@@ -11,21 +11,74 @@ use mxks_core::layout::Lang;
 
 use crate::engine::{Command, Status};
 
-/// Embedded 32x32 tray icons for EN, RU and any other layout; the active
-/// layout's key is drawn in front. The macOS menu bar renders template images
-/// from alpha alone, so it gets variants with the letters cut out.
+/// Tray icon pixel sizes we ship, in the order `tray_icon_size_index` maps the
+/// system DPI onto: the notification area asks for 16px at 96 DPI and scales
+/// that request with the DPI, so a 24px and a 32px set cover 150% and 200%.
+#[cfg(feature = "tray")]
+const TRAY_ICON_SIZES: [u32; 3] = [16, 24, 32];
+
+/// Embedded tray icons for EN, RU and any other layout, one row per size: a
+/// coloured card with a white key label — bordeaux "EN", navy "RU", graphite
+/// "mx" for any other layout. They are drawn flat on purpose: the notification
+/// area renders them at 16-24px, where detailed artwork turns into mush. The
+/// macOS menu bar uses template alpha only, so it gets label-only variants.
+/// Regenerate with `scripts/gen-icons-from-art.py`.
 #[cfg(all(feature = "tray", not(target_os = "macos")))]
-const TRAY_PNGS: [&[u8]; 3] = [
-    include_bytes!("../assets/tray-en.png"),
-    include_bytes!("../assets/tray-ru.png"),
-    include_bytes!("../assets/tray-none.png"),
+const TRAY_PNGS: [[&[u8]; 3]; 3] = [
+    [
+        include_bytes!("../assets/tray-en-16.png"),
+        include_bytes!("../assets/tray-ru-16.png"),
+        include_bytes!("../assets/tray-none-16.png"),
+    ],
+    [
+        include_bytes!("../assets/tray-en-24.png"),
+        include_bytes!("../assets/tray-ru-24.png"),
+        include_bytes!("../assets/tray-none-24.png"),
+    ],
+    [
+        include_bytes!("../assets/tray-en-32.png"),
+        include_bytes!("../assets/tray-ru-32.png"),
+        include_bytes!("../assets/tray-none-32.png"),
+    ],
 ];
 #[cfg(all(feature = "tray", target_os = "macos"))]
-const TRAY_PNGS: [&[u8]; 3] = [
-    include_bytes!("../assets/tray-en-template.png"),
-    include_bytes!("../assets/tray-ru-template.png"),
-    include_bytes!("../assets/tray-none-template.png"),
+const TRAY_PNGS: [[&[u8]; 3]; 3] = [
+    [
+        include_bytes!("../assets/tray-en-template-16.png"),
+        include_bytes!("../assets/tray-ru-template-16.png"),
+        include_bytes!("../assets/tray-none-template-16.png"),
+    ],
+    [
+        include_bytes!("../assets/tray-en-template-24.png"),
+        include_bytes!("../assets/tray-ru-template-24.png"),
+        include_bytes!("../assets/tray-none-template-24.png"),
+    ],
+    [
+        include_bytes!("../assets/tray-en-template-32.png"),
+        include_bytes!("../assets/tray-ru-template-32.png"),
+        include_bytes!("../assets/tray-none-template-32.png"),
+    ],
 ];
+
+/// Index into `TRAY_PNGS` for the bitmap the shell will actually draw.
+#[cfg(all(feature = "tray", target_os = "windows"))]
+fn tray_icon_size_index() -> usize {
+    use windows::Win32::UI::HiDpi::GetDpiForSystem;
+
+    // Called after winit has made the process DPI aware, so this is the real
+    // system DPI. 96 -> 16px, 150% -> 24px, 200% -> 32px.
+    match unsafe { GetDpiForSystem() } {
+        0..=119 => 0,
+        120..=167 => 1,
+        _ => 2,
+    }
+}
+
+#[cfg(all(feature = "tray", not(target_os = "windows")))]
+fn tray_icon_size_index() -> usize {
+    // The macOS menu bar wants the @2x template; ksni takes a 32px pixmap.
+    2
+}
 
 /// One tray icon per layout state, converted once for the tray backend.
 #[cfg(feature = "tray")]
@@ -50,7 +103,12 @@ impl<T> LayoutIcons<T> {
 fn decode_tray_icons<T>(
     mut convert: impl FnMut(Vec<u8>, u32, u32) -> anyhow::Result<T>,
 ) -> anyhow::Result<LayoutIcons<T>> {
-    let [en, ru, other] = TRAY_PNGS;
+    let index = tray_icon_size_index();
+    tracing::info!(
+        size = TRAY_ICON_SIZES[index],
+        "tray icon size selected for this DPI"
+    );
+    let [en, ru, other] = TRAY_PNGS[index];
     let mut load = |png: &[u8]| {
         let (rgba, width, height) = decode_tray_icon(png)?;
         convert(rgba, width, height)
@@ -80,8 +138,8 @@ fn decode_tray_icon(png: &[u8]) -> anyhow::Result<(Vec<u8>, u32, u32)> {
         .context("failed to decode embedded tray icon")?
         .into_rgba8();
     let (width, height) = image.dimensions();
-    if (width, height) != (32, 32) {
-        bail!("embedded tray icon must be 32x32, got {width}x{height}");
+    if width != height || !TRAY_ICON_SIZES.contains(&width) {
+        bail!("embedded tray icon must be square and {TRAY_ICON_SIZES:?}, got {width}x{height}");
     }
     Ok((image.into_raw(), width, height))
 }
@@ -779,7 +837,7 @@ pub fn start(_cmd_tx: Sender<Command>, _status_rx: Receiver<Status>, _initial_st
 }
 #[cfg(all(test, feature = "tray"))]
 mod tests {
-    use super::{decode_tray_icon, decode_tray_icons, LayoutIcons, MenuView};
+    use super::{decode_tray_icon, decode_tray_icons, LayoutIcons, MenuView, TRAY_ICON_SIZES};
     use crate::engine::Status;
     use mxks_core::layout::Lang;
 
@@ -821,20 +879,33 @@ mod tests {
     }
 
     #[test]
-    fn embedded_icons_are_32x32_rgba() {
+    fn embedded_icons_are_square_rgba_at_every_size() {
         // Both sets, so a broken macOS template also fails on other hosts.
-        let pngs: [&[u8]; 6] = [
-            include_bytes!("../assets/tray-en.png"),
-            include_bytes!("../assets/tray-ru.png"),
-            include_bytes!("../assets/tray-none.png"),
-            include_bytes!("../assets/tray-en-template.png"),
-            include_bytes!("../assets/tray-ru-template.png"),
-            include_bytes!("../assets/tray-none-template.png"),
+        let pngs: [&[u8]; 18] = [
+            include_bytes!("../assets/tray-en-16.png"),
+            include_bytes!("../assets/tray-ru-16.png"),
+            include_bytes!("../assets/tray-none-16.png"),
+            include_bytes!("../assets/tray-en-24.png"),
+            include_bytes!("../assets/tray-ru-24.png"),
+            include_bytes!("../assets/tray-none-24.png"),
+            include_bytes!("../assets/tray-en-32.png"),
+            include_bytes!("../assets/tray-ru-32.png"),
+            include_bytes!("../assets/tray-none-32.png"),
+            include_bytes!("../assets/tray-en-template-16.png"),
+            include_bytes!("../assets/tray-ru-template-16.png"),
+            include_bytes!("../assets/tray-none-template-16.png"),
+            include_bytes!("../assets/tray-en-template-24.png"),
+            include_bytes!("../assets/tray-ru-template-24.png"),
+            include_bytes!("../assets/tray-none-template-24.png"),
+            include_bytes!("../assets/tray-en-template-32.png"),
+            include_bytes!("../assets/tray-ru-template-32.png"),
+            include_bytes!("../assets/tray-none-template-32.png"),
         ];
         for png in pngs {
             let (rgba, width, height) = decode_tray_icon(png).expect("embedded icon");
-            assert_eq!((width, height), (32, 32));
-            assert_eq!(rgba.len(), 32 * 32 * 4);
+            assert_eq!(width, height);
+            assert!(TRAY_ICON_SIZES.contains(&width));
+            assert_eq!(rgba.len(), (width * height * 4) as usize);
             let (pixels, remainder) = rgba.as_chunks::<4>();
             assert!(remainder.is_empty());
             assert!(pixels.iter().any(|pixel| pixel[3] == 0));
